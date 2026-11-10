@@ -9,7 +9,7 @@ unreduced output."""
 
 import sys
 from collections import defaultdict
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -229,8 +229,11 @@ def test_index_source_compressor_writes_its_main_cache_rows():
         _produce_k=lambda latent, positions, rope: calls.append(
             ("produce_k", latent, rope)
         ),
-        weights_proj=lambda normed: ("weights", None),
-        forward_q=lambda qr, qr_scale, weights, positions, rope: ("q", None, weights),
+        forward_q=lambda qr, qr_scale, weights, positions, rope, normed: (
+            "q",
+            None,
+            "weights",
+        ),
         indexer_op=lambda *args: calls.append(("indexer_op",)),
     )
     attn = SimpleNamespace(
@@ -271,10 +274,9 @@ class _Fork:
 def _index_layer(calls, *, source):
     """An index layer's attention for `select`; `calls` records its launches."""
     indexer = SimpleNamespace(
-        weights_proj=lambda x: (calls.append("weights_proj"), ("weights", None))[1],
-        forward_q=lambda qr, scale, w, pos, rope: (
+        forward_q=lambda qr, scale, w, pos, rope, normed: (
             calls.append("forward_q"),
-            ("q", "q_scale", w),
+            ("q", "q_scale", "weights"),
         )[1],
         _produce_k=lambda latent, pos, rope: calls.append(("produce_k", rope)),
         indexer_op=lambda *args: calls.append(("indexer_op", args[1])),
@@ -328,7 +330,6 @@ def test_index_source_runs_its_chains_in_order_without_side_streams(select):
     assert calls == [
         ("compress", "rope", {}),
         ("produce_k", "indexer_rope"),
-        "weights_proj",
         "forward_q",
         ("indexer_op", ("q", "q_scale")),
     ]
@@ -345,7 +346,7 @@ def test_index_source_forks_its_query_chain(select):
 def test_index_consumer_has_one_chain(select):
     calls: list = []
     assert select(_index_layer(calls, source=False), True) == []
-    assert calls == ["weights_proj", "forward_q", ("indexer_op", ("q", "q_scale"))]
+    assert calls == ["forward_q", ("indexer_op", ("q", "q_scale"))]
 
 
 @pytest.mark.parametrize("tp", [4, 8])
@@ -376,13 +377,14 @@ def test_index_select_gives_the_indexer_k1s_mxfp8_qr(takes):
 
     seen: list = []
 
-    def forward_q(qr, scale, w, pos, rope):
+    def forward_q(qr, scale, w, pos, rope, hidden):
+        # the head weights are forward_q's to produce, not the caller's
+        assert w is None and hidden is normed
         seen.append(qr)
-        return ("q", "q_scale", w)
+        return ("q", "q_scale", "weights")
 
     indexer = SimpleNamespace(
         _mono_takes_mxfp8_qr=takes,  # as `_takes_mxfp8_qr` caches it
-        weights_proj=lambda x: ("weights", None),
         forward_q=forward_q,
         indexer_op=lambda *args: None,
     )
@@ -2123,3 +2125,69 @@ def test_step_glue_hooks_leave_the_runner_its_code_when_off(monkeypatch, off):
             assert state.num_drafted_and_verified(None, None) is None
     finally:
         glue.item_enabled.cache_clear()
+
+
+@pytest.mark.parametrize("gate, lora", [(False, False), (True, False), (True, True)])
+def test_select_skips_weights_proj_when_the_quant_projects(monkeypatch, gate, lora):
+    """_select runs weights_proj only when the indexer's Q quant cannot project."""
+    from vllm.lora.layers.base import BaseLayerWithLoRA
+    from vllm.models.deepseek_v41.amd import rocm
+
+    rows, n_head, head_dim = 7, 32, 128
+    normed, qr = torch.randn(rows, 64), torch.randn(rows, 16)
+    weights = torch.randn(rows, n_head)
+    q = torch.randn(rows, n_head * head_dim)
+    out = ((q, torch.zeros(rows, n_head, dtype=torch.int32)), torch.randn(rows, n_head))
+    calls: list[tuple] = []
+
+    def forward(self, hidden):
+        calls.append(("weights_proj", hidden))
+        return weights, None
+
+    base = BaseLayerWithLoRA if lora else torch.nn.Module
+    weights_proj = type("WeightsProj", (base,), {"forward": forward})()
+    weights_proj.weight = torch.randn(n_head, 64)
+
+    def projects(hidden, weight):
+        assert hidden is normed and weight is weights_proj.weight
+        return gate
+
+    def quant(*args, **kwargs):
+        calls.append(("quant", args, kwargs))
+        return out
+
+    monkeypatch.setattr(rocm, "rocm_mxfp4_indexer_q_projects_weights", projects)
+    monkeypatch.setattr(rocm, "rocm_mxfp4_indexer_q_quant", quant)
+    indexer = SimpleNamespace(
+        n_head=n_head,
+        head_dim=head_dim,
+        softmax_scale=head_dim**-0.5,
+        use_fp4_kv=True,
+        indexer_weights_dtype=torch.float32,
+        weights_proj=weights_proj,
+        _wq_b_proj=lambda qr_, qr_scale: q,
+        akr_dense_gemm=None,  # no amd_kernels route on wq_b
+        _mono_takes_mxfp8_qr=False,
+        indexer_op=lambda *args: calls.append(("indexer_op", *args)),
+    )
+    cls = rocm.DeepseekV41RocmMxfp4Indexer
+    indexer.projects_weights = MethodType(cls.projects_weights, indexer)
+    indexer.forward_q = MethodType(cls.forward_q, indexer)
+    attn = SimpleNamespace(
+        compressor=None,
+        indexer=indexer,
+        indexer_rotary_emb=SimpleNamespace(cos_sin_cache=torch.randn(32, 64)),
+    )
+    md._select(SimpleNamespace(attn=attn), torch.arange(rows), normed, qr)
+
+    projected = gate and not lora
+    assert [c[0] for c in calls] == [
+        *([] if projected else ["weights_proj"]),
+        "quant",
+        "indexer_op",
+    ]
+    _, args, kwargs = calls[-2]
+    assert args[3] is (None if projected else weights)
+    assert kwargs["hidden_states"] is normed
+    assert kwargs["weights_proj"] is weights_proj.weight
+    assert calls[-1][4] is out[1]
