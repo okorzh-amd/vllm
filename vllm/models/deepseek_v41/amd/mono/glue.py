@@ -8,8 +8,6 @@ and zero fills), except `mean_hc`, which sums the hc copies in the order of
 torch's `mean(dim=1)` of a contiguous [tokens, hc, dim] tensor (sequential,
 fp32, then * 1/hc, rounded once).
 
-- `engram_masks`: the image-span mask, its negation and the lookback mask
-  (3 elementwise launches).
 - `mean_hc`: the mean over hc of every aux hidden-state layer's reconstructed
   stream (one launch per layer).
 - `embed_ids`: the vocab-shard embedding lookup (mask, index_select,
@@ -45,61 +43,6 @@ def item_enabled(item: str) -> bool:
     glue, head, head_gather, bookkeeping) names `item`; for per-item A/B runs."""
     off = os.environ.get("VLLM_DSV41_MONO_GLUE_OFF", "")
     return item not in {x.strip() for x in off.split(",")}
-
-
-@triton.jit(do_not_specialize=["num_ids", "num_lookback"])
-def _engram_masks_kernel(
-    ids_ptr,
-    lookback_ptr,
-    image_ptr,
-    keep_ptr,
-    lookback_dead_ptr,
-    num_ids,
-    num_lookback,
-    sentinel,
-    BLOCK: tl.constexpr,
-):
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    m = offs < num_ids
-    image = tl.load(ids_ptr + offs, mask=m, other=0) == sentinel
-    tl.store(image_ptr + offs, image, mask=m)
-    tl.store(keep_ptr + offs, ~image, mask=m)
-    ml = offs < num_lookback
-    dead = tl.load(lookback_ptr + offs, mask=ml, other=0) == sentinel
-    tl.store(lookback_dead_ptr + offs, dead, mask=ml)
-
-
-def engram_masks(
-    input_ids: torch.Tensor, lookback_token_ids: torch.Tensor, sentinel: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """(ids == sentinel, ids != sentinel, lookback == sentinel) in one launch.
-
-    `input_ids` is 1-D and contiguous; the lookback window may be any
-    contiguous 2-D tensor (its mask has the same shape).
-    """
-    assert input_ids.is_contiguous() and lookback_token_ids.is_contiguous()
-    num_ids = input_ids.numel()
-    num_lookback = lookback_token_ids.numel()
-    image = torch.empty(input_ids.shape, dtype=torch.bool, device=input_ids.device)
-    keep = torch.empty_like(image)
-    dead = torch.empty(
-        lookback_token_ids.shape, dtype=torch.bool, device=input_ids.device
-    )
-    block = 256
-    grid = (max(triton.cdiv(max(num_ids, num_lookback), block), 1),)
-    _engram_masks_kernel[grid](
-        input_ids,
-        lookback_token_ids,
-        image,
-        keep,
-        dead,
-        num_ids,
-        num_lookback,
-        sentinel,
-        BLOCK=block,
-        num_warps=1,
-    )
-    return image, keep, dead
 
 
 @triton.jit(do_not_specialize=["num_tokens"])

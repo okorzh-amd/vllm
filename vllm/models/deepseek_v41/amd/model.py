@@ -105,7 +105,7 @@ from ..common.engram import (
     can_share_engram_tables,
     gather_engram_hashes,
 )
-from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID, image_sentinel_mask
+from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -1021,26 +1021,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     raise NotImplementedError(
                         "engram needs `lookback_token_ids` from the model runner"
                     )
-                if (
-                    glue.step_glue_on()
-                    and glue.item_enabled("glue")
-                    and input_ids.ndim == 1
-                    and input_ids.is_contiguous()
-                ):
-                    image_mask, engram_mask, lookback_dead = glue.engram_masks(
-                        input_ids, lookback_token_ids, IMAGE_SENTINEL_BASE_ID
-                    )
-                else:
-                    image_mask = image_sentinel_mask(input_ids)
-                    engram_mask = ~image_mask
-                    lookback_dead = image_sentinel_mask(lookback_token_ids)
-                engram_hashes = self.engram_hash(
+                # The hash launch takes the dead tokens from the ids it
+                # reads and writes the keep mask: no separate mask launch.
+                engram_hashes, engram_mask = self.engram_hash.hash_with_dead_token(
                     input_ids,
                     positions,
                     swa_metadata.query_start_loc,
-                    image_mask,
                     lookback_token_ids,
-                    lookback_dead,
+                    IMAGE_SENTINEL_BASE_ID,
                 )
             else:
                 # DP-sharded lookups are collective, so a replica skipping the

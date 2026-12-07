@@ -187,7 +187,7 @@ None.
   with batch-sharded sampling, trace replay, sampling masks, fp64 Gumbel noise,
   NaN counting, adaptive verification or FLy. Greedy ids equal vLLM's sampler;
   temperature rows reproduce `gumbel_sample`'s noise.
-- `glue.py`: the Engram masks, the aux-layer hidden-state means and the
+- `glue.py`: the aux-layer hidden-state means and the
   embedding gather as fewer launches (`amd/model.py`). An aux state that an
   amd_kernels mHC seam already emitted as a mean (`akr_mhc`) is kept as it is.
 

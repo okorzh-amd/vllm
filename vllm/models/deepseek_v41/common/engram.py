@@ -293,11 +293,23 @@ def _hash_ids_kernel(
     lookback_col_stride,
     lookback_mask_row_stride,
     lookback_mask_col_stride,
+    keep_mask=None,
+    DEAD_TOKEN_ID: tl.constexpr = None,
 ):
+    # With DEAD_TOKEN_ID a token is dead iff it has that id: `dead_mask` and
+    # `lookback_dead_mask` are not read, and the layer-0 programs also write
+    # `keep_mask` (uint8 [num_tokens], 1 = not dead).
     token = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     layer = tl.program_id(1)
     num_layers = tl.num_programs(1)
     valid = token < num_tokens
+    if DEAD_TOKEN_ID is not None:
+        own_token = tl.load(input_ids + token * input_stride, valid, other=0)
+        tl.store(
+            keep_mask + token,
+            (own_token != DEAD_TOKEN_ID).to(tl.uint8),
+            valid & (layer == 0),
+        )
     # Upper bound in query_start_loc[1:], including repeated padding boundaries.
     lo = tl.full((BLOCK_T,), 0, tl.int32)
     hi = tl.full((BLOCK_T,), num_query_rows, tl.int32)
@@ -328,9 +340,12 @@ def _hash_ids_kernel(
             input_ids + batch_idx * input_stride, valid & in_batch, other=0
         )
         batch_source = tl.load(token_map + batch_token, valid & in_batch, other=0)
-        batch_dead = tl.load(
-            dead_mask + batch_idx * mask_stride, valid & in_batch, other=False
-        )
+        if DEAD_TOKEN_ID is not None:
+            batch_dead = batch_token == DEAD_TOKEN_ID
+        else:
+            batch_dead = tl.load(
+                dead_mask + batch_idx * mask_stride, valid & in_batch, other=False
+            )
         batch_source = tl.where(batch_dead, dead_id, batch_source)
 
         col = chunk_start - 1 - lookback
@@ -343,13 +358,16 @@ def _hash_ids_kernel(
         )
         known = in_window & (window_token >= 0)
         window_source = tl.load(token_map + window_token, known, other=0)
-        window_dead = tl.load(
-            lookback_dead_mask
-            + req * lookback_mask_row_stride
-            + col * lookback_mask_col_stride,
-            known,
-            other=False,
-        )
+        if DEAD_TOKEN_ID is not None:
+            window_dead = window_token == DEAD_TOKEN_ID
+        else:
+            window_dead = tl.load(
+                lookback_dead_mask
+                + req * lookback_mask_row_stride
+                + col * lookback_mask_col_stride,
+                known,
+                other=False,
+            )
         window_source = tl.where(window_dead, dead_id, window_source)
 
         source = tl.where(
@@ -446,15 +464,33 @@ class NgramHashState(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
         query_start_loc: torch.Tensor,
-        dead_mask: torch.Tensor,
+        dead_mask: torch.Tensor | None,
         lookback_token_ids: torch.Tensor,
-        lookback_dead_mask: torch.Tensor,
+        lookback_dead_mask: torch.Tensor | None,
+        *,
+        dead_token_id: int | None = None,
+        keep_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute [tokens, layers, hash columns] int32 n-gram hashes.
 
         History comes from the current chunk, then the runner's lookback
-        window.
+        window. With `dead_token_id` the launch takes
+        `input_ids == dead_token_id` and `lookback_token_ids == dead_token_id`
+        for the two dead masks (pass None for them) and fills the bool
+        `keep_mask` [tokens] with `input_ids != dead_token_id`.
         """
+        keep_bytes: torch.Tensor | None = None
+        mask_stride = lookback_mask_row_stride = lookback_mask_col_stride = 0
+        if dead_token_id is not None:
+            assert dead_mask is None and lookback_dead_mask is None
+            assert keep_mask is not None and keep_mask.shape == input_ids.shape
+            assert keep_mask.dtype == torch.bool and keep_mask.is_contiguous()
+            keep_bytes = keep_mask.view(torch.uint8)
+        else:
+            assert dead_mask is not None and lookback_dead_mask is not None
+            mask_stride = dead_mask.stride(0)
+            lookback_mask_row_stride = lookback_dead_mask.stride(0)
+            lookback_mask_col_stride = lookback_dead_mask.stride(1)
         num_tokens = input_ids.shape[0]
         num_layers, max_ngram = self.multipliers.shape
         num_heads = self.primes.shape[-1]
@@ -478,7 +514,7 @@ class NgramHashState(nn.Module):
             num_tokens,
             self.pad_id,
             input_stride=input_ids.stride(0),
-            mask_stride=dead_mask.stride(0),
+            mask_stride=mask_stride,
             position_stride=positions.stride(0),
             query_stride=query_start_loc.stride(0),
             num_query_rows=query_start_loc.numel() - 1,
@@ -490,11 +526,39 @@ class NgramHashState(nn.Module):
             lookback_depth=lookback_token_ids.shape[1],
             lookback_row_stride=lookback_token_ids.stride(0),
             lookback_col_stride=lookback_token_ids.stride(1),
-            lookback_mask_row_stride=lookback_dead_mask.stride(0),
-            lookback_mask_col_stride=lookback_dead_mask.stride(1),
+            lookback_mask_row_stride=lookback_mask_row_stride,
+            lookback_mask_col_stride=lookback_mask_col_stride,
+            keep_mask=keep_bytes,
+            DEAD_TOKEN_ID=dead_token_id,
             num_warps=4,
         )
         return output
+
+    def hash_with_dead_token(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        lookback_token_ids: torch.Tensor,
+        dead_token_id: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward` for callers whose dead tokens are one token id.
+
+        Returns the hashes and the keep mask (`input_ids != dead_token_id`)
+        from the one hash launch, with no separate mask launches.
+        """
+        keep_mask = input_ids.new_empty(input_ids.shape, dtype=torch.bool)
+        hashes = self.forward(
+            input_ids,
+            positions,
+            query_start_loc,
+            None,
+            lookback_token_ids,
+            None,
+            dead_token_id=dead_token_id,
+            keep_mask=keep_mask,
+        )
+        return hashes, keep_mask
 
 
 def _engram_head_shard_weight_loader(
