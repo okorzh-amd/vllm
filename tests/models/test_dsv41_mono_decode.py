@@ -780,6 +780,75 @@ def test_merge_widths_cover_every_step_width(tp, draft):
     assert all(SLICES + 2 * rows <= BLOCKS for rows in widths)
 
 
+def test_tp2_merges_the_target_layers_only():
+    """At TP2 the target's layers merge at the step widths of 1..8 requests of
+    5 drafts; the DSpark draft's layers, generic there, have no merge width."""
+    from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS
+    from vllm.models.deepseek_v41.amd.mono.layer import SLICES
+
+    widths = md.MERGE_WIDTHS[(2, False)]
+    assert widths == (6, 12, 18, 24, 30, 36, 42, 48)
+    assert set(widths) <= set(md.MERGE_WIDTHS[(8, False)])
+    assert all(SLICES + 2 * rows <= BLOCKS for rows in widths)
+    assert (2, True) not in md.MERGE_WIDTHS
+
+
+def _gfx950_layer(monkeypatch):
+    import vllm.platforms.rocm as rocm
+    from vllm.models.deepseek_v41.amd.mono import layer
+
+    monkeypatch.setattr(layer, "GFX942", False)
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: 4)
+    return layer
+
+
+@pytest.mark.parametrize("ratio", [0, 1, 2])
+def test_tp2_tuned_builds_are_the_target_layers(monkeypatch, ratio):
+    """At TP2 a target layer of every compress ratio takes the tuned build, as
+    a K2 + K1 merge needs of both its layers. A DSpark draft layer does not:
+    it stays generic there, and tuned at TP4 and TP8."""
+    layer = _gfx950_layer(monkeypatch)
+    experts, topk = layer.DRAFT_ROUTING
+    draft = dict(experts=experts, topk=topk, ug_groups=1, swa_width=192)
+    for rows in md.MERGE_WIDTHS[(2, False)]:
+        key = layer.MonoBuild(rows, 2, ratio)
+        assert key.tuned and key.tuned_front and key.tuned_seam
+        assert not layer.MonoBuild(rows, 2, ratio, generic=True).tuned
+        assert not layer.MonoBuild(rows, 2, ratio, ffn_only=True).tuned
+        assert not layer.MonoBuild(rows, 2, ratio, ug_groups=1).tuned
+    for tp in (2, 4, 8):
+        key = layer.MonoBuild(5, tp, ratio, **draft)
+        assert key.tuned == key.tuned_front == (tp != 2)
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_tp2_runner_merges_at_its_widths(monkeypatch, draft):
+    """`DSV41MonoLayer.merges` at TP2: the target runner at the table's widths
+    (its ratio-0 build is tuned), the draft runner never."""
+    layer = _gfx950_layer(monkeypatch)
+    from vllm.models.deepseek_v41.amd.mono import runner as mono_runner
+
+    monkeypatch.setattr(mono_runner, "GFX942", False)
+    experts, topk = layer.DRAFT_ROUTING if draft else TARGET_ROUTING
+    stub = SimpleNamespace(
+        merge_widths=md.MERGE_WIDTHS.get((2, draft), ()),
+        build=lambda rows, ratio: layer.MonoBuild(
+            rows,
+            2,
+            ratio,
+            experts=experts,
+            topk=topk,
+            ug_groups=1 if draft else mono_runner.ug_groups_at(2, rows),
+        ),
+    )
+    merged = [
+        rows
+        for rows in range(1, md.MAX_ROWS + 1)
+        if mono_runner.DSV41MonoLayer.merges(stub, rows)
+    ]
+    assert merged == ([] if draft else list(md.MERGE_WIDTHS[(2, False)]))
+
+
 @pytest.mark.parametrize("tp", [2, 4, 8])
 def test_ug_groups_are_one_or_two(tp):
     from vllm.models.deepseek_v41.amd.mono.runner import ug_groups_at

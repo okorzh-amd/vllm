@@ -695,7 +695,9 @@ def _merged_matches_two_launches(
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "1")
     g = torch.Generator().manual_seed(0)
     # one request, then two at once: 7 then 14 target rows, 6 then 12 draft
-    # rows
+    # rows. At TP2 the merge widths are those of 5 drafts: 6 then 12 target
+    # rows, and the draft's layers do not merge.
+    drafts = 5 if tp == 2 else 6
     prompts = [
         torch.randint(1000, 60000, (n,), generator=g).tolist()
         for n in (1000, 1300, 1700)
@@ -721,7 +723,7 @@ def _merged_matches_two_launches(
         enable_prefix_caching=False,
         kv_cache_memory_bytes=2 << 30,
         kv_cache_dtype=kv,
-        speculative_config={"method": "dspark", "num_speculative_tokens": 6},
+        speculative_config={"method": "dspark", "num_speculative_tokens": drafts},
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE",
             "max_cudagraph_capture_size": 16,
@@ -737,7 +739,7 @@ def _merged_matches_two_launches(
         ranks = runner.llm.collective_rpc("merged_replays")
     # 34 target boundaries and 2 draft ones a merge width, two widths
     for a, r in zip(one, ranks):
-        assert r["merged"] == [68, 4], r["merged"]
+        assert r["merged"] == [68, 0 if tp == 2 else 4], r["merged"]
         assert r["forked"], "no index source forked"
         assert min(len(a["target"]), len(a["draft"])) >= STEPS, a
         # the two-request steps replayed too
@@ -930,9 +932,9 @@ def test_mono_decode_matches_the_model(
                 for i, (q, c) in enumerate(zip(got_q, clean_q)):
                     assert q < 1.3 * c, f"rank {rank} layer {i} {what} {q} vs {c}"
 
-    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`), at TP4 and TP8
-    # (`mono_decode.MERGE_WIDTHS`).
-    if (tp, rows) in ((4, 8), (8, 8)) and arch == "cdna4":
+    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`), at TP2 (the
+    # target's layers), TP4 and TP8 (`mono_decode.MERGE_WIDTHS`).
+    if (tp, rows) in ((2, 8), (4, 8), (8, 8)) and arch == "cdna4":
         _merged_matches_two_launches(vllm_runner, monkeypatch, tp, kv)
 
 

@@ -98,6 +98,10 @@ def _merge_widths(draft: bool) -> tuple[int, ...]:
 MERGE_WIDTHS: dict[tuple[int, bool], tuple[int, ...]] = {
     (tp, draft): _merge_widths(draft) for tp in (4, 8) for draft in (False, True)
 }
+# TP2: the target's layers, at the step widths of 1..8 requests of 5 drafts. A
+# merged launch needs the tuned builds of both layers (`layer.TUNED_RATIOS`,
+# every compress ratio); the draft's layers are generic at TP2 and do not merge.
+MERGE_WIDTHS[(2, False)] = tuple(range(6, MAX_ROWS + 1, 6))
 
 _runner = None
 _draft_runner = None
