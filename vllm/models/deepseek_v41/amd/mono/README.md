@@ -191,6 +191,29 @@ None.
   embedding gather as fewer launches (`amd/model.py`). An aux state that an
   amd_kernels mHC seam already emitted as a mean (`akr_mhc`) is kept as it is.
 
+Two items depend on how the engine samples; the layer launches and the other
+items above do not. By speculative config (`draft_sample_method` /
+`rejection_sample_method`; `synthetic` is vLLM's synthetic acceptance, the
+others verify against the target's distribution):
+
+| drafts / rejection | fused LM head, greedy requests | fused LM head, temperature requests | sharded draft head (`draft_head.py`) |
+|---|---|---|---|
+| no speculation | served | served | - |
+| greedy / `standard` | served | served | on |
+| greedy / `block` | served | vLLM's sampler | on |
+| greedy / `synthetic` | served | served | on |
+| probabilistic / `standard` | served | vLLM's sampler | off (`ops/fused_markov.py`) |
+| probabilistic / `block` | served | vLLM's sampler | off (`ops/fused_markov.py`) |
+| probabilistic / `synthetic` | served | served | off (`ops/fused_markov.py`) |
+
+A step is served only when every request of its batch is: one temperature
+request in a "vLLM's sampler" row leaves the whole step to vLLM's sampler and
+rejection sampler (`MonoLmHead.sample_ok`; logged once as "step not served").
+So with probabilistic drafts, block rejection and real acceptance, the fused
+head runs on all-greedy steps only and the draft keeps its per-position
+launches. `tests/models/test_dsv41_mono_lm_head_gate.py` checks the fused
+head's columns.
+
 `VLLM_DSV41_MONO_STEP_GLUE=0` turns the step glue off; `VLLM_DSV41_MONO_GLUE_OFF`
 takes a comma list of items (`step_inputs`, `swa_meta`, `glue`, `head`,
 `head_gather`, `bookkeeping`).
