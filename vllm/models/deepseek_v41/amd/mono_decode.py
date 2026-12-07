@@ -886,6 +886,42 @@ class MonoDecodeLayer:
         assert nxt.mono is not None
         return nxt.mono._whole_step(nxt, rows)[0] is None
 
+    def folds(
+        self,
+        layer: "DeepseekV4DecoderLayer",
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        post_mix: torch.Tensor,
+        res_mix: torch.Tensor,
+        pre_mix: torch.Tensor,
+        engram_hashes: torch.Tensor | None = None,
+    ) -> bool:
+        """Whether `__call__` on these inputs, the previous layer's outputs,
+        runs K1 with the fold on a step whose launches the runner merges. The
+        previous layer's K2 can then merge with this K1 even when a tap reads
+        its outputs: K1 only reads them, and on such a step the runner keeps a
+        layer's outputs until the K2 two layers later, so the tap can run after
+        this layer."""
+        if self.ffn_only or self.draft:
+            return False
+        if layer.engram is not None and engram_hashes is not None:
+            return False  # the Engram's `mhc_post` flushes before K1
+        tensors = (x, residual, post_mix, res_mix, pre_mix)
+        if not all(t is not None and t.is_contiguous() for t in tensors):
+            return False
+        rows = x.shape[0]
+        if self._whole_step(layer, rows)[0] is not None:
+            return False
+        if not _mono_runner(x.device, plain_fp8_kv=self.plain_fp8_kv).merges(rows):
+            return False
+        logger.info_once(
+            "DSv4.1 mono decode: hidden state %d posted after its layer's K1 "
+            "(decode steps of %d rows)",
+            layer.attn.layer_id,
+            rows,
+        )
+        return True
+
     def __call__(
         self,
         layer: "DeepseekV4DecoderLayer",

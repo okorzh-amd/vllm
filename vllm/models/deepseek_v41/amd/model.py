@@ -755,7 +755,7 @@ class DeepseekV4DecoderLayer(nn.Module):
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
-    _mono_link_key: tuple[int, ...] | None = None
+    _mono_linked = False
     # amd_kernels mHC tail (set at load) and its per-step aux request
     akr_tail_ready = False
     akr_tail_aux = False
@@ -944,12 +944,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         return self.embed_tokens(input_ids)
 
     def _link_mono(self) -> None:
-        key = tuple(self.aux_hidden_state_layers)
-        if key != self._mono_link_key:
-            self._mono_link_key = key
-            link_layers(
-                list(islice(self.layers, self.start_layer, self.end_layer)), key
-            )
+        if not self._mono_linked:
+            self._mono_linked = True
+            link_layers(list(islice(self.layers, self.start_layer, self.end_layer)))
 
     def make_empty_intermediate_tensors(
         self,
@@ -1215,6 +1212,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ran_layers = False
         self.akr_tail_aux = False
         akr_aux_layers: set[int] = set()
+        owed: tuple[torch.Tensor, ...] | None = None
         for idx in layer_ids:
             ran_layers = True
             layer = self.layers[idx]
@@ -1241,6 +1239,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 engram_hashes,
                 engram_mask,
             )
+            if owed is not None:
+                # The aux id before this layer, from the previous layer's
+                # outputs: its K2 ran merged with this layer's K1.
+                aux_recon = self.mhc_post(*owed)
+                aux_hidden_states.append(
+                    aux_recon if defer_aux_mean else aux_recon.mean(dim=1)
+                )
+                final_aux_recon = aux_recon
+                owed = None
             if idx in akr_aux_layers:
                 aux_hidden_states.append(layer.akr_mhc.aux_out)
             if isinstance(hidden_states, akr_mhc.SeamCarry):
@@ -1269,6 +1276,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 self.decoder_replay_layers is not None
                 and idx + 1 == self.decoder_replay_start
             ):
+                nxt_layer = self.layers[idx + 1] if idx + 1 in layer_ids else None
+                nxt_mono = getattr(nxt_layer, "mono", None)
+                if (
+                    nxt_mono is not None
+                    and not self.use_sequence_parallel
+                    and nxt_mono.folds(
+                        nxt_layer,
+                        hidden_states,
+                        residual,
+                        post_mix,
+                        res_mix,
+                        pre_mix,
+                        engram_hashes,
+                    )
+                ):
+                    # Post these outputs after the next layer's K1, so that
+                    # this layer's K2 can merge with it.
+                    owed = (hidden_states, residual, post_mix, res_mix)
+                    continue
                 mono_flush()
                 aux_recon = self.mhc_post(hidden_states, residual, post_mix, res_mix)
                 # Deferred: the caller means every aux stream in one launch.

@@ -629,6 +629,289 @@ def test_reading_a_layers_outputs_flushes_a_deferred_k2(monkeypatch, run, case, 
     assert events == want
 
 
+FOLD_CASES = [
+    # (id, run kwargs, mono kwargs, folds, K1 runs on the same inputs)
+    ("merging-step", dict(merges=True), {}, True, True),
+    ("eager", dict(merges=True, mode=CUDAGraphMode.NONE), {}, True, True),
+    ("width-not-merged", dict(merges=False), {}, False, True),
+    ("piecewise", dict(merges=True, mode=CUDAGraphMode.PIECEWISE), {}, False, False),
+    ("no-metadata", dict(merges=True, metadata="a dummy run"), {}, False, False),
+    (
+        "prefill",
+        dict(merges=True, metadata={"swa": _swa(num_prefills=1), "comp": None}),
+        {},
+        False,
+        False,
+    ),
+    ("too-many-rows", dict(merges=True, max_rows=M - 1), {}, False, False),
+    ("ffn-only", dict(merges=True), dict(ffn_only=True), False, False),
+    ("draft", dict(merges=True), dict(draft=True), False, True),
+]
+
+
+def _layer_inputs():
+    a = _inputs()
+    return a["x"], a["residual"], a["post_mix"], a["res_mix"], a["pre_mix"]
+
+
+@pytest.mark.parametrize(
+    ("kw", "mono_kw", "folds", "k1"),
+    [c[1:] for c in FOLD_CASES],
+    ids=[c[0] for c in FOLD_CASES],
+)
+def test_folds_only_where_k1_folds_on_a_merging_step(run, kw, mono_kw, folds, k1):
+    """`folds` says yes only for inputs on which `__call__` runs K1 with the
+    fold, on a step whose launches the runner merges."""
+    mono = md.MonoDecodeLayer(**mono_kw)
+    layer = _layer()
+    layer.attn.layer_id = 37
+    out, calls = run(mono=mono, layer=layer, **kw)
+    if k1:
+        assert calls[0][1]["fold"] is True
+    else:
+        assert out is None and not calls
+    assert mono.folds(layer, *_layer_inputs()) is folds
+    assert k1 or not folds
+
+
+def test_folds_declines_the_engram_and_split_inputs(run):
+    mono, layer = md.MonoDecodeLayer(), _layer()
+    layer.attn.layer_id = 14
+    layer.mhc_post = lambda x, *args: x.unsqueeze(1).expand(-1, 4, -1).contiguous()
+    layer.engram = lambda residual, hashes, mask: residual
+    layer.engram.layer_hash_index = 0
+    hashes = torch.zeros(M, 2, dtype=torch.int64)
+    out, calls = run(mono=mono, layer=layer, merges=True, engram_hashes=hashes)
+    assert calls[0][1]["fold"] is False  # K1 takes the Engram's residual settled
+    args = _layer_inputs()
+    assert mono.folds(layer, *args, hashes) is False
+    assert mono.folds(layer, *args, None) is True  # no Engram write this step
+    split = args[1].transpose(1, 2)[:, :4, :4]
+    assert not split.is_contiguous()
+    assert mono.folds(layer, args[0], split, *args[2:]) is False
+    assert mono.folds(layer, args[0], None, *args[2:]) is False
+
+
+def test_folds_asks_the_runner_of_the_layers_kv_layout(run):
+    layer = _layer()
+    layer.attn.layer_id = 37
+    run(layer=layer, merges=True)
+    runner = md._mono_runner(None)
+    assert runner.plain_fp8_kv is False
+    mono = md.MonoDecodeLayer(plain_fp8_kv=True)
+    assert mono.folds(layer, *_layer_inputs()) is True
+    assert runner.plain_fp8_kv is True and runner.draft is None
+
+
+class _TapMono:
+    def __init__(self, events, folds):
+        self.events, self._folds = events, folds
+
+    def folds(self, layer, x, residual, post_mix, res_mix, pre_mix, hashes=None):
+        self.events.append(f"folds {layer.i}")
+        self.asked = (x, residual, post_mix, res_mix, pre_mix, hashes)
+        return self._folds
+
+
+class _TapLayer:
+    """A layer adding 1: the hidden state before layer i is i everywhere."""
+
+    def __init__(self, events, i, folds=None):
+        self.events, self.i = events, i
+        self.mono = None if folds is None else _TapMono(events, folds)
+
+    def __call__(self, x, *args):
+        self.events.append(f"layer {self.i}")
+        return (x + 1,) * 5
+
+
+def _tap_model(monkeypatch, events, folds, aux, **attrs):
+    cls, model, x = _target_model(monkeypatch, events, **attrs)
+    model.layers = [_TapLayer(events, i, f) for i, f in enumerate(folds)]
+    model.aux_hidden_state_layers = aux
+    model.akr_tail_ready = False
+    pending = SimpleNamespace(pending=True, flush=lambda: events.append("flush"))
+    monkeypatch.setattr(md, "_runner", pending)
+    return cls, model, x
+
+
+TAP_CASES = [
+    # (id, folds a layer (None: no mono), aux ids, layer range, events, aux values)
+    (
+        "next-k1-folds",
+        (None, None, True, None),
+        (2,),
+        range(4),
+        ["layer 0", "layer 1", "folds 2", "layer 2", "mhc_post", "layer 3"],
+        [2.0],
+    ),
+    (
+        "next-declines",
+        (None, None, False, None),
+        (2,),
+        range(4),
+        ["layer 0", "layer 1", "folds 2", "flush", "mhc_post", "layer 2", "layer 3"],
+        [2.0],
+    ),
+    (
+        "next-not-mono",
+        (None, None, None, None),
+        (2,),
+        range(4),
+        ["layer 0", "layer 1", "flush", "mhc_post", "layer 2", "layer 3"],
+        [2.0],
+    ),
+    (
+        "consecutive",
+        (None, True, True, True),
+        (1, 2, 3),
+        range(4),
+        ["layer 0", "folds 1", "layer 1", "mhc_post", "folds 2", "layer 2"]
+        + ["mhc_post", "folds 3", "layer 3", "mhc_post"],
+        [1.0, 2.0, 3.0],
+    ),
+    (
+        "mixed",
+        (None, None, True, None),
+        (1, 2, 3),
+        range(4),
+        ["layer 0", "flush", "mhc_post", "layer 1", "folds 2", "layer 2"]
+        + ["mhc_post", "flush", "mhc_post", "layer 3"],
+        [1.0, 2.0, 3.0],
+    ),
+    (
+        "after-the-last-layer",
+        (None, None, None, True),
+        (4,),
+        range(4),
+        ["layer 0", "layer 1", "layer 2", "layer 3", "flush", "mhc_post"],
+        [4.0],
+    ),
+    (
+        "next-layer-outside-the-range",
+        (None, None, True, None),
+        (2,),
+        range(2),
+        ["layer 0", "layer 1", "flush", "mhc_post"],
+        [2.0],
+    ),
+]
+
+
+@pytest.mark.parametrize("defer_aux_mean", [False, True])
+@pytest.mark.parametrize(
+    ("folds", "aux", "ids", "events", "values"),
+    [c[1:] for c in TAP_CASES],
+    ids=[c[0] for c in TAP_CASES],
+)
+def test_aux_tap_runs_after_the_next_layers_k1(
+    monkeypatch, folds, aux, ids, events, values, defer_aux_mean
+):
+    """Where the next layer's K1 folds on a merging step, the aux hidden state
+    is the same `mhc_post` of the same outputs, launched after that layer and
+    without a flush before it; anywhere else the tap is the flush and post
+    before the next layer."""
+    log: list[str] = []
+    cls, model, x = _tap_model(monkeypatch, log, folds, aux, decoder_replay_start=4)
+    out = cls._run_layers(
+        model, ids, x, None, None, x, x, x, x, None, None, M,
+        defer_aux_mean=defer_aux_mean,
+    )  # fmt: skip
+    assert log == events
+    taps = out[5]
+    # the stub post adds the hc axis: kept for the caller's one mean launch
+    assert all(a.shape == ((M, 1, 8) if defer_aux_mean else (M, 8)) for a in taps)
+    assert [float(a.mean()) for a in taps] == values
+    assert all(float(a.std()) == 0.0 for a in taps)
+    # the last post is kept for the model's final one
+    assert out[6] is not None and float(out[6].mean()) == values[-1]
+
+
+def test_aux_tap_posts_the_previous_layers_outputs(monkeypatch):
+    """`folds` decides on what the next layer's `__call__` is given, the
+    previous layer's five outputs and the step's Engram hashes, and the post
+    after the next layer takes those outputs, not the next layer's."""
+    log: list[str] = []
+    cls, model, x = _tap_model(
+        monkeypatch, log, (None, None, True, None), (2,), decoder_replay_start=4
+    )
+    outs = tuple(torch.full((M, 8), float(i)) for i in range(5))
+    model.layers[1] = lambda *args: outs
+    posted = []
+    model.mhc_post = lambda *args: posted.append(args) or args[0].unsqueeze(1)
+    hashes, mask = torch.zeros(M, 2, dtype=torch.int64), torch.ones(M, 2)
+    cls._run_layers(model, range(4), x, None, None, x, x, x, x, hashes, mask, M)
+    asked = model.layers[2].mono.asked
+    # layer outputs are (x, residual, post_mix, res_mix, pre_mix)
+    assert all(a is b for a, b in zip(asked[:5], outs, strict=True))
+    assert asked[5] is hashes
+    assert len(posted) == 1
+    assert all(a is b for a, b in zip(posted[0], outs[:4], strict=True))
+
+
+def test_aux_tap_takes_the_stock_post_under_sequence_parallel(monkeypatch):
+    from vllm.models.deepseek_v41.amd import model as model_mod
+
+    log: list[str] = []
+    cls, model, x = _tap_model(
+        monkeypatch, log, (None, None, True, None), (2,), decoder_replay_start=4
+    )
+    model.use_sequence_parallel = True
+    monkeypatch.setattr(model_mod, "sp_all_gather", lambda t: t)
+    cls._run_layers(model, range(4), x, None, None, x, x, x, x, None, None, M)
+    assert log == ["layer 0", "layer 1", "flush", "mhc_post", "layer 2", "layer 3"]
+
+
+def test_the_replay_cut_tap_stays_with_the_replay_layers(monkeypatch):
+    log: list[str] = []
+    cls, model, x = _tap_model(
+        monkeypatch, log, (None, None, True, None), (2,), decoder_replay_start=2
+    )
+    model.decoder_replay_layers = object()
+    out = cls._run_layers(model, range(2), x, None, None, x, x, x, x, None, None, M)
+    assert log == ["layer 0", "layer 1"] and out[5] == []
+    log.clear()
+    hidden, pre_mix, *aux = cls._run_replay_layers(model, x, x, None, x, x, x, x)
+    assert log == ["flush", "mhc_post", "layer 2", "layer 3", "flush", "mhc_post"]
+    assert len(aux) == 1
+
+
+def _aux_model(layers, aux):
+    return SimpleNamespace(
+        layers=layers,
+        start_layer=0,
+        end_layer=len(layers),
+        aux_hidden_state_layers=aux,
+        _mono_linked=False,
+    )
+
+
+def test_model_links_the_layers_across_the_aux_ids():
+    from vllm.models.deepseek_v41.amd import model as model_mod
+
+    layers = [_layer() for _ in range(4)]
+    for i, layer in enumerate(layers):
+        layer.attn.layer_id, layer.mono = i, md.MonoDecodeLayer()
+    model = _aux_model(layers, (1, 2, 3))
+    model_mod.DeepseekV4Model._link_mono(model)
+    assert [layer.mono.next_layer for layer in layers] == [*layers[1:], None]
+    layers[0].mono.next_layer = None
+    model_mod.DeepseekV4Model._link_mono(model)  # linked once
+    assert layers[0].mono.next_layer is None
+
+
+def test_a_layer_before_an_aux_id_defers_its_k2(run):
+    """With the model's links, the K2 of the layer before an aux id merges."""
+    from vllm.models.deepseek_v41.amd import model as model_mod
+
+    layer, nxt = _layer(), _layer()
+    layer.attn.layer_id, nxt.attn.layer_id = 36, 37
+    layer.mono, nxt.mono = md.MonoDecodeLayer(), md.MonoDecodeLayer()
+    model_mod.DeepseekV4Model._link_mono(_aux_model([layer, nxt], (37,)))
+    out, calls = run(layer=layer, mono=layer.mono, merges=True)
+    assert calls[0][1]["defer"] is True
+
+
 def _linear():
     """A dense linear whose weights vLLM processes at load."""
     return SimpleNamespace(
