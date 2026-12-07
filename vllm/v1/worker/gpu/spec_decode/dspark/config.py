@@ -35,6 +35,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     supported_options = DFlashSpeculatorConfig.supported_options | {
         "dspark_draft_topk",
         "draft_lm_head_quantization",
+        "target_lm_head_quantization",
     }
     uses_separate_workspace_lane = True
     # DSpark predicts acceptance with its own confidence head.
@@ -191,6 +192,29 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                     "Spark DSpark drafter on ROCm"
                 )
             check_draft_lm_head_quantization(spec)
+
+        if spec.target_lm_head_quantization is not None:
+            # The target runs on the drafter's copy of its own lm_head
+            # (`load_dspark_model`), so the two options name one tensor.
+            if spec.target_lm_head_quantization != spec.draft_lm_head_quantization:
+                raise ValueError(
+                    "target_lm_head_quantization="
+                    f"{spec.target_lm_head_quantization!r} needs the same "
+                    "draft_lm_head_quantization, got "
+                    f"{spec.draft_lm_head_quantization!r}: the target shares "
+                    "the drafter's quantized lm_head copy"
+                )
+            if "DSparkV41DraftModel" not in draft.architectures:
+                raise ValueError(
+                    "target_lm_head_quantization is only supported with the "
+                    "DeepSeek-V4.1 DSpark drafter"
+                )
+            target = spec.target_model_config
+            if target is not None and target.head_dtype != target.dtype:
+                raise ValueError(
+                    "target_lm_head_quantization needs the lm_head to run in "
+                    f"the model dtype, got head_dtype={target.head_dtype}."
+                )
 
         assert spec.target_model_config is not None
         _validate_qwen3_omni_dspark(

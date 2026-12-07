@@ -75,6 +75,34 @@ def _get_dspark_parallel_config(
     )
 
 
+def share_quantized_lm_head_with_target(
+    target_language_model: nn.Module,
+    draft_model: nn.Module,
+    draft_head: nn.Module | None,
+    quantization: str,
+) -> None:
+    """speculative_config.target_lm_head_quantization: make the target compute
+    its logits on `draft_head`, the quantized copy of the target's own lm_head
+    shard that `share_target_lm_head` installed on the drafter. One tensor
+    serves both models, and `refresh_quantized_lm_heads(draft_model)` keeps it
+    in step with the target's weights."""
+    use_quantized_lm_head = getattr(
+        target_language_model, "use_quantized_lm_head", None
+    )
+    if (
+        use_quantized_lm_head is None
+        or draft_head is None
+        or draft_head is not getattr(draft_model, "lm_head", None)
+    ):
+        raise ValueError(
+            "target_lm_head_quantization needs a target that can run its "
+            "logits on the drafter's quantized lm_head copy, got "
+            f"{type(target_language_model).__name__} with "
+            f"{type(draft_model).__name__}"
+        )
+    use_quantized_lm_head(draft_head, quantization)
+
+
 def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
@@ -146,11 +174,18 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
         getattr(draft_model_config.hf_config, "draft_vocab_size", None)
         or draft_model_config.get_vocab_size()
     )
-    share_target_lm_head(
+    draft_head = share_target_lm_head(
         draft_model,
         get_target_lm_head(target_model, target_language_model),
         speculative_config.draft_lm_head_quantization,
         can_share=draft_output_vocab_size == target_vocab_size,
     )
+    if speculative_config.target_lm_head_quantization is not None:
+        share_quantized_lm_head_with_target(
+            target_language_model,
+            draft_model,
+            draft_head,
+            speculative_config.target_lm_head_quantization,
+        )
 
     return draft_model

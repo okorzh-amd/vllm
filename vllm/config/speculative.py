@@ -128,6 +128,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
     "draft_lm_head_quantization",
+    "target_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
     "speculator_options",
@@ -537,6 +538,15 @@ class SpeculativeConfig:
     and per-token activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
+    target_lm_head_quantization: Literal["fp8"] | None = None
+    """Run the target's logits on the quantized lm_head copy that
+    `draft_lm_head_quantization` builds for a DeepSeek-V4.1 DSpark drafter on
+    ROCm, instead of the fp16/bf16 lm_head. It must equal
+    `draft_lm_head_quantization`: both models share the one copy, so no
+    weight is added. Off by default: unlike the draft option it changes the
+    logits every token is verified and sampled with. It pays where the
+    per-rank lm_head shard is large (TP 2 on MI355X); at TP 8 the fp8 head is
+    slower than the fp16/bf16 one."""
     use_local_argmax_reduction: bool = False
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
@@ -749,6 +759,7 @@ class SpeculativeConfig:
             "code_revision",
             "index_share_for_mtp_iteration",
             "draft_lm_head_quantization",
+            "target_lm_head_quantization",
             "use_local_argmax_reduction",
             "prompt_lookup_max",
             "prompt_lookup_min",

@@ -1680,6 +1680,12 @@ class DeepseekV41LLMForCausalLM(
     # The MTP draft head is not LoRA-adapted.
     lora_skip_prefixes = ["mtp."]
 
+    # speculative_config.target_lm_head_quantization: the DSpark drafter's
+    # quantized copy of `lm_head`, held in a tuple so that it is not
+    # registered as a submodule (it is the drafter's, and its weights are
+    # derived, never loaded).
+    _quantized_lm_head: tuple[ParallelLMHead] | None = None
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -1720,6 +1726,38 @@ class DeepseekV41LLMForCausalLM(
 
         self.set_moe_parameters()
 
+    def use_quantized_lm_head(self, head: ParallelLMHead, quantization: str) -> None:
+        """Compute this model's logits on `head`, a quantized copy of its own
+        lm_head shard (`quantized_lm_head_copy`), instead of `lm_head`."""
+        lm_head = self.lm_head
+        if (
+            head is lm_head
+            or not isinstance(lm_head, ParallelLMHead)
+            or head.tp_size != lm_head.tp_size
+            or head.org_vocab_size != lm_head.org_vocab_size
+            or head.output_size_per_partition != lm_head.output_size_per_partition
+            or head.input_size_per_partition != lm_head.input_size_per_partition
+        ):
+            raise ValueError(
+                "target_lm_head_quantization needs a quantized copy of this "
+                "rank's lm_head shard"
+            )
+        self._quantized_lm_head = (head,)
+        logger.info(
+            "DSv4.1 target lm_head: logits run on the %s copy shared with the "
+            "drafter (%d x %d per rank, weight %s); the %s lm_head stays "
+            "loaded as its source.",
+            quantization,
+            head.output_size_per_partition,
+            head.input_size_per_partition,
+            head.weight.dtype,
+            lm_head.weight.dtype,
+        )
+
+    def _logits_head(self) -> nn.Module:
+        quantized = self._quantized_lm_head
+        return self.lm_head if quantized is None else quantized[0]
+
     def set_moe_parameters(self) -> None:
         self.num_expert_groups = getattr(self.config, "n_group", 1)
         self.num_moe_layers = self.config.num_hidden_layers
@@ -1747,18 +1785,19 @@ class DeepseekV41LLMForCausalLM(
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
         # amd_kernels route `lm_head` (gemm.bf16_gemm)
-        logits = akr_draft.lm_head_logits(
-            self.logits_processor, self.lm_head, hidden_states
-        )
+        head = self._logits_head()
+        logits = akr_draft.lm_head_logits(self.logits_processor, head, hidden_states)
         if logits is None:
-            logits = self.logits_processor(self.lm_head, hidden_states)
+            logits = self.logits_processor(head, hidden_states)
         return logits
 
     def compute_logits_local(
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
-        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+        return self.logits_processor(
+            self._logits_head(), hidden_states, skip_gather=True
+        )
 
     @staticmethod
     def get_model_state_cls():
