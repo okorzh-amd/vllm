@@ -491,6 +491,110 @@ def test_dsv4_context_kv_uses_one_stacked_wkv_projection(
     assert calls[1][3] is slot_mappings[2]
 
 
+def _amd_dsv41_context_step(monkeypatch, fused_glue: bool, plain: bool):
+    """Run the AMD DSv4.1 draft context step on stand-ins; return the launches
+    in order and the (layer, kv) rows handed to the insert.
+
+    `plain=False`: the layers have an fp8_ds_mla SWA cache (uint8 rows), which
+    the real `draft_ctx.plain_layers` / `finish_plain` decline. `plain=True`:
+    both are stand-ins that take the layers (the kernel needs a GPU)."""
+    dspark_module = importlib.import_module("vllm.models.deepseek_v41.amd.dspark")
+    draft_ctx = dspark_module.draft_ctx
+    launches: list[str] = []
+    inserted: list[tuple[int, torch.Tensor]] = []
+    rows, head_dim = 6, 4
+
+    def fused_wqa_wkv(x):
+        launches.append("fused_wqa_wkv")
+        return torch.zeros(rows, 8), None
+
+    layers = [
+        SimpleNamespace(
+            attn=SimpleNamespace(
+                index=i,
+                fused_wqa_wkv=fused_wqa_wkv,
+                kv_norm=lambda kv, offset=i: kv + offset,
+                swa_cache_layer=SimpleNamespace(
+                    kv_cache=torch.zeros(1, 64, 584, dtype=torch.uint8)
+                ),
+            )
+        )
+        for i in range(3)
+    ]
+
+    def context_wkv_proj(main_x):
+        launches.append("context_wkv_proj")
+        return torch.arange(rows * 3 * head_dim, dtype=torch.float32).view(rows, -1)
+
+    def shared_input(linears, x, quantized=None):
+        launches.append("shared_mxfp8_input")
+        return SimpleNamespace()
+
+    def finish_plain(attns, qr_kvs, positions, slots, koffs=None):
+        launches.append("finish_plain")
+        return True
+
+    monkeypatch.setattr(dspark_module, "shared_mxfp8_input", shared_input)
+    monkeypatch.setattr(dspark_module, "QuantizedActivation", SimpleNamespace)
+    monkeypatch.setattr(draft_ctx, "stacked_kv", lambda linears, x: None)
+    if plain:
+        monkeypatch.setattr(draft_ctx, "plain_layers", lambda attns: True)
+        monkeypatch.setattr(draft_ctx, "finish_plain", finish_plain)
+    else:
+        # no device is needed to see that the layers are not plain
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        dspark_module,
+        "_insert_context_kv",
+        lambda attn, kv, positions, slots: inserted.append((attn.index, kv.clone())),
+    )
+    model = SimpleNamespace(
+        config=SimpleNamespace(head_dim=head_dim),
+        context_wkv_proj=context_wkv_proj,
+        layers=layers,
+        num_dspark_layers=3,
+        fused_glue=fused_glue,
+        _main_x_q=None,
+    )
+    dspark_module.DSparkDeepseekV4Model.precompute_and_store_context_kv(
+        model,
+        torch.zeros(rows, 5),
+        torch.arange(rows),
+        [torch.arange(rows)] * 3,
+    )
+    return launches, inserted
+
+
+@_ROCM_ONLY
+def test_dsv41_amd_context_kv_skips_unused_launches_off_plain_fp8(monkeypatch):
+    """Layers `finish_plain` does not write (e.g. fp8_ds_mla KV): the fused
+    path runs no input quantization and no per-layer wq_a|wkv GEMM, and the
+    rows inserted are those of the path without the draft glue."""
+    launches, inserted = _amd_dsv41_context_step(monkeypatch, True, plain=False)
+    assert launches == ["context_wkv_proj"]
+
+    ref_launches, ref_inserted = _amd_dsv41_context_step(monkeypatch, False, False)
+    assert ref_launches == ["context_wkv_proj"]
+    assert [i for i, _ in inserted] == [i for i, _ in ref_inserted] == [0, 1, 2]
+    for (_, kv), (_, ref_kv) in zip(inserted, ref_inserted, strict=True):
+        assert torch.equal(kv, ref_kv)
+
+
+@_ROCM_ONLY
+def test_dsv41_amd_context_kv_keeps_fused_path_on_plain_fp8(monkeypatch):
+    """Per-tensor fp8_e4m3 layers keep the fused path: one shared input, the
+    three per-layer GEMMs (no stacked weight here) and one finish launch."""
+    launches, inserted = _amd_dsv41_context_step(monkeypatch, True, plain=True)
+    assert launches == [
+        "shared_mxfp8_input",
+        "fused_wqa_wkv",
+        "fused_wqa_wkv",
+        "fused_wqa_wkv",
+        "finish_plain",
+    ]
+    assert inserted == []
+
+
 @pytest.mark.cpu_test
 def test_k3_dspark_mla_kv_cache_spec_groups_with_target_mla():
     """The draft's MLA layers must share a KV cache group with the target's."""

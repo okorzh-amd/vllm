@@ -252,19 +252,20 @@ class DSparkDeepseekV4Model(nn.Module):
         """
         # the quantization of main_x that the norm which made it did, if any
         main_x_q, self._main_x_q = self._main_x_q, None
+        attns = [layer.attn for layer in self.layers]
         if (
             self.fused_glue
             and context_slot_mappings is not None
             and all(m is not None for m in context_slot_mappings)
+            # `finish_plain` writes per-tensor fp8_e4m3 layers only. For other
+            # KV formats nothing below is used: skip the quantization and GEMMs.
+            and draft_ctx.plain_layers(attns)
         ):
             # Every layer projects the same main_x: quantize it once.
             gemm_in = shared_mxfp8_input(
                 [layer.attn.fused_wqa_wkv for layer in self.layers], main_x, main_x_q
             )
-            attns = [layer.attn for layer in self.layers]
-            if isinstance(gemm_in, QuantizedActivation) and draft_ctx.plain_layers(
-                attns
-            ):
+            if isinstance(gemm_in, QuantizedActivation):
                 # the kv columns of all three layers' GEMMs as one GEMM
                 kv = draft_ctx.stacked_kv([a.fused_wqa_wkv for a in attns], gemm_in)
                 if kv is not None and draft_ctx.finish_plain(
