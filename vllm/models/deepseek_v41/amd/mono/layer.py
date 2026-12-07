@@ -59,7 +59,8 @@ MAX_TOKENS = 48
 # The compress ratios of the target layers that take the tuned paths, by TP
 # size (`MonoBuild.tuned`): the paths were built for TP2's ratio 2 and measured
 # to pay at TP4 / TP8 for every ratio (-4 us a layer at 6 rows, -9 us at 24).
-TUNED_RATIOS = {2: (2,), 4: (0, 1, 2), 8: (0, 1, 2)}
+# No tuned path reads the compress ratio, so every ratio takes them at TP2 too.
+TUNED_RATIOS = {2: (0, 1, 2), 4: (0, 1, 2), 8: (0, 1, 2)}
 # The routed experts and top-k of the DSpark draft's layers (V4.1-Flash): they
 # take the tuned paths too (-0.5 .. -5.4 us a layer at TP4 / TP8, bit-exact).
 DRAFT_ROUTING = (128, 3)

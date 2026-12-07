@@ -29,7 +29,7 @@ new, reading vLLM's KV records and weights as loaded.
   on gfx950, plain fp8 rows (`--kv-cache-dtype fp8_e4m3`, `MonoBuild.plain_fp8_kv`),
   text tokens (the routing bias is `e_score_correction_bias`).
 - Tuned builds (`MonoBuild.tuned`): the target's layers whose (TP size, compress
-  ratio) is in `layer.TUNED_RATIOS` (TP2 ratio 2, TP4 and TP8 ratios 0, 1, 2) on
+  ratio) is in `layer.TUNED_RATIOS` (every compress ratio at TP2, TP4 and TP8) on
   gfx950 compile paths tuned for those step widths, bit-exact against the
   generic code that every other build compiles unchanged; they have a scratch
   layout of their own. At TP4 and TP8 every layer's K1 (the DSpark draft's too)
